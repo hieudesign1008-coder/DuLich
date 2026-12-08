@@ -1163,16 +1163,36 @@ export function ItineraryModal({ initial, defaultDate, onClose, onSave }: Itiner
 /* ======================== ADMIN PIN MODAL ======================== */
 interface AdminPinModalProps {
   expectedPin: string;
+  isGoogleAdminSignedIn: boolean;
+  signedInEmail?: string | null;
+  authBusy?: boolean;
+  authError?: string;
+  onGoogleSignIn: () => void;
+  onSignOutGoogle?: () => void;
   onClose: () => void;
   onSuccess: () => void;
 }
 
-export function AdminPinModal({ expectedPin, onClose, onSuccess }: AdminPinModalProps) {
+export function AdminPinModal({
+  expectedPin,
+  isGoogleAdminSignedIn,
+  signedInEmail,
+  authBusy = false,
+  authError = '',
+  onGoogleSignIn,
+  onSignOutGoogle,
+  onClose,
+  onSuccess,
+}: AdminPinModalProps) {
   const [pin, setPin] = useState('');
   const [error, setError] = useState('');
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isGoogleAdminSignedIn) {
+      onGoogleSignIn();
+      return;
+    }
     if (pin.trim() === expectedPin) {
       onSuccess();
     } else {
@@ -1204,7 +1224,9 @@ export function AdminPinModal({ expectedPin, onClose, onSuccess }: AdminPinModal
                 Đăng nhập Admin
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Nhập mã PIN để thêm, sửa, xóa dữ liệu
+                {isGoogleAdminSignedIn
+                  ? 'Nhập mã PIN để mở khóa chỉnh sửa'
+                  : 'Xác thực Google để lưu & đồng bộ đám mây'}
               </p>
             </div>
           </div>
@@ -1218,42 +1240,109 @@ export function AdminPinModal({ expectedPin, onClose, onSuccess }: AdminPinModal
           </button>
         </div>
 
-        <div>
-          <input
-            type="password"
-            inputMode="numeric"
-            maxLength={6}
-            autoFocus
-            value={pin}
-            onChange={(e) => {
-              setPin(e.target.value.replace(/\D/g, ''));
-              setError('');
-            }}
-            placeholder="••••••"
-            className="w-full min-h-[52px] text-center text-2xl tracking-[0.4em] font-bold rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0E7C86]"
-          />
-          {error && (
-            <p className="text-xs font-medium text-rose-600 dark:text-rose-400 mt-2">
-              {error}
+        {!isGoogleAdminSignedIn ? (
+          <div className="space-y-3">
+            <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+              Mọi người trong nhóm có thể xem dữ liệu trực tiếp mà không cần đăng nhập. Riêng
+              quyền <strong>thêm / sửa / xóa</strong> cần đăng nhập đúng tài khoản Google quản trị
+              viên để đồng bộ an toàn lên đám mây.
             </p>
-          )}
-        </div>
 
-        <div className="grid grid-cols-2 gap-2.5 pt-1">
-          <button
-            type="button"
-            onClick={onClose}
-            className="min-h-[46px] rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-sm cursor-pointer"
-          >
-            Hủy
-          </button>
-          <button
-            type="submit"
-            className="min-h-[46px] rounded-xl bg-[#0E7C86] hover:bg-[#0C636C] text-white font-semibold text-sm cursor-pointer"
-          >
-            Mở khóa
-          </button>
-        </div>
+            {signedInEmail && (
+              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-xs text-amber-800 dark:text-amber-200 leading-relaxed">
+                Tài khoản <strong>{signedInEmail}</strong> không có quyền Admin. Vui lòng chọn
+                đúng tài khoản Google quản trị viên.
+              </div>
+            )}
+
+            {authError && (
+              <p className="text-xs font-medium text-rose-600 dark:text-rose-400">{authError}</p>
+            )}
+
+            <button
+              type="button"
+              disabled={authBusy}
+              onClick={onGoogleSignIn}
+              className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-[#0E7C86] hover:bg-[#0C636C] disabled:opacity-60 text-white font-semibold text-sm flex items-center justify-center gap-2.5 transition-colors cursor-pointer"
+            >
+              <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="currentColor"
+                  d="M21.35 11.1h-9.18v2.98h5.27c-.23 1.37-1.54 4.02-5.27 4.02-3.17 0-5.76-2.62-5.76-5.85s2.59-5.85 5.76-5.85c1.81 0 3.02.77 3.71 1.43l2.53-2.44C16.79 3.88 14.69 3 12.17 3 7.1 3 3 7.11 3 12.25s4.1 9.25 9.17 9.25c5.29 0 8.8-3.72 8.8-8.95 0-.6-.06-1.06-.14-1.45z"
+                />
+              </svg>
+              <span>
+                {authBusy
+                  ? 'Đang mở đăng nhập Google...'
+                  : signedInEmail
+                  ? 'Chọn tài khoản Google khác'
+                  : 'Đăng nhập bằng Google'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="w-full min-h-[44px] rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-sm cursor-pointer"
+            >
+              Tiếp tục chế độ chỉ xem
+            </button>
+          </div>
+        ) : (
+          <>
+            {signedInEmail && (
+              <div className="px-3 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200/80 dark:border-emerald-800/70 text-xs text-emerald-800 dark:text-emerald-300 flex items-center justify-between gap-2">
+                <span className="truncate">Đã xác thực: {signedInEmail}</span>
+                {onSignOutGoogle && (
+                  <button
+                    type="button"
+                    onClick={onSignOutGoogle}
+                    className="font-semibold underline shrink-0 cursor-pointer"
+                  >
+                    Đổi TK
+                  </button>
+                )}
+              </div>
+            )}
+
+            <div>
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={6}
+                autoFocus
+                value={pin}
+                onChange={(e) => {
+                  setPin(e.target.value.replace(/\D/g, ''));
+                  setError('');
+                }}
+                placeholder="••••••"
+                className="w-full min-h-[52px] text-center text-2xl tracking-[0.4em] font-bold rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0E7C86]"
+              />
+              {error && (
+                <p className="text-xs font-medium text-rose-600 dark:text-rose-400 mt-2">
+                  {error}
+                </p>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={onClose}
+                className="min-h-[46px] rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-sm cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                className="min-h-[46px] rounded-xl bg-[#0E7C86] hover:bg-[#0C636C] text-white font-semibold text-sm cursor-pointer"
+              >
+                Mở khóa
+              </button>
+            </div>
+          </>
+        )}
       </form>
     </div>
   );

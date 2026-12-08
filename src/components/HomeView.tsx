@@ -6,6 +6,7 @@ import {
   BedDouble,
   ChevronDown,
   ChevronUp,
+  Clock,
   Edit3,
   Info,
   MapPin,
@@ -85,6 +86,92 @@ function formatItineraryRange(startTime: string, endTime?: string): string {
   return `${formatDateTime(startTime)} → ${formatDateTime(endTime)}`;
 }
 
+type ItineraryPhase = 'upcoming' | 'active' | 'warning' | 'critical' | 'past';
+
+interface ItineraryStatusInfo {
+  phase: ItineraryPhase;
+  remainingMs: number;
+  remainingPercent: number;
+}
+
+function parseLocalDateTimeMs(value?: string): number | null {
+  if (!value) return null;
+  const match = value.trim().match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/);
+  if (match) {
+    const [, y, m, d, hh = '0', mm = '0', ss = '0'] = match;
+    const ms = new Date(
+      Number(y),
+      Number(m) - 1,
+      Number(d),
+      Number(hh),
+      Number(mm),
+      Number(ss),
+      0
+    ).getTime();
+    return Number.isNaN(ms) ? null : ms;
+  }
+  const fallback = Date.parse(value);
+  return Number.isNaN(fallback) ? null : fallback;
+}
+
+function formatRemainingDuration(ms: number): string {
+  if (ms < 60_000) return 'dưới 1 phút';
+  const totalMins = Math.ceil(ms / 60_000);
+  if (totalMins < 60) return `${totalMins} phút`;
+  const totalHours = Math.floor(totalMins / 60);
+  const remMins = totalMins % 60;
+  if (totalHours < 24) {
+    return remMins > 0 ? `${totalHours}g ${remMins}p` : `${totalHours} giờ`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return remHours > 0 ? `${days} ngày ${remHours}g` : `${days} ngày`;
+}
+
+function getItineraryStatus(
+  item: ItineraryItem,
+  nextChronoItem: ItineraryItem | undefined,
+  nowMs: number
+): ItineraryStatusInfo {
+  const startMs = parseLocalDateTimeMs(item.startTime);
+  if (startMs === null) {
+    return { phase: 'upcoming', remainingMs: 0, remainingPercent: 100 };
+  }
+
+  let endMs = parseLocalDateTimeMs(item.endTime);
+  if (endMs === null || endMs <= startMs) {
+    const nextStartMs = parseLocalDateTimeMs(nextChronoItem?.startTime);
+    const sameDay =
+      nextChronoItem &&
+      (nextChronoItem.startTime || '').split('T')[0] === (item.startTime || '').split('T')[0];
+    if (sameDay && nextStartMs !== null && nextStartMs > startMs) {
+      endMs = nextStartMs;
+    } else {
+      endMs = startMs + 60 * 60 * 1000;
+    }
+  }
+
+  if (nowMs < startMs) {
+    return { phase: 'upcoming', remainingMs: endMs - startMs, remainingPercent: 100 };
+  }
+  if (nowMs >= endMs) {
+    return { phase: 'past', remainingMs: 0, remainingPercent: 0 };
+  }
+
+  const totalMs = endMs - startMs;
+  const remainingMs = Math.max(0, endMs - nowMs);
+  const ratio = totalMs > 0 ? remainingMs / totalMs : 0;
+  const remainingPercent = Math.max(0, Math.min(100, Math.round(ratio * 100)));
+
+  if (ratio <= 0.15) {
+    return { phase: 'critical', remainingMs, remainingPercent };
+  }
+  if (ratio <= 0.3) {
+    return { phase: 'warning', remainingMs, remainingPercent };
+  }
+  return { phase: 'active', remainingMs, remainingPercent };
+}
+
 export function HomeView({
   state,
   summary,
@@ -114,6 +201,12 @@ export function HomeView({
   const shareCardRef = useRef<HTMLDivElement | null>(null);
   const [expandedAdvances, setExpandedAdvances] = useState<Record<string, boolean>>({});
   const [expandedFamilies, setExpandedFamilies] = useState<Record<string, boolean>>({});
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 5000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     if (!showShareTooltip) return;
@@ -194,15 +287,25 @@ export function HomeView({
 
         {/* TIMELINE LỘ TRÌNH GỌN GÀNG */}
         {(() => {
-          const sortedStops = [...(state.itinerary || [])].sort(compareItineraryItems);
-          const visibleStops = showAllStops ? sortedStops : sortedStops.slice(0, 3);
-          const hiddenCount = Math.max(0, sortedStops.length - visibleStops.length);
-          const distinctDays = new Set(
-            sortedStops.map((s) => (s.startTime || '').split('T')[0]).filter(Boolean)
+          const chronologicalStops = [...(state.itinerary || [])].sort(compareItineraryItems);
+          const withStatus = chronologicalStops.map((item, idx) => ({
+            item,
+            status: getItineraryStatus(item, chronologicalStops[idx + 1], nowMs),
+          }));
+          const activeAndUpcoming = withStatus.filter((entry) => entry.status.phase !== 'past');
+          const pastStops = withStatus.filter((entry) => entry.status.phase === 'past');
+          const orderedStops = [...activeAndUpcoming, ...pastStops];
+
+          const visibleStops = showAllStops ? orderedStops : orderedStops.slice(0, 3);
+          const hiddenCount = Math.max(0, orderedStops.length - visibleStops.length);
+          const distinctActiveDays = new Set(
+            activeAndUpcoming
+              .map((s) => (s.item.startTime || '').split('T')[0])
+              .filter(Boolean)
           );
-          const showDayHeaders = distinctDays.size > 1;
-          const firstStop = sortedStops[0];
-          const lastStop = sortedStops[sortedStops.length - 1];
+          const showDayHeaders = distinctActiveDays.size > 1;
+          const firstStop = chronologicalStops[0];
+          const lastStop = chronologicalStops[chronologicalStops.length - 1];
 
           return (
             <div className="bg-white dark:bg-[#131E24] rounded-2xl border border-slate-200/80 dark:border-slate-800 px-4 py-3.5 sm:px-5">
@@ -219,7 +322,7 @@ export function HomeView({
                         Lộ trình chuyến đi
                       </h2>
                       <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
-                        · {sortedStops.length} chặng
+                        · {chronologicalStops.length} chặng
                       </span>
                     </div>
                     {!timelineExpanded && firstStop && (
@@ -252,7 +355,7 @@ export function HomeView({
 
               {timelineExpanded && (
                 <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800">
-                  {sortedStops.length === 0 ? (
+                  {chronologicalStops.length === 0 ? (
                     <div className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-sm text-slate-500 dark:text-slate-400">
                       <span>Chưa có mốc lộ trình nào (xuất phát, điểm dừng, kết thúc).</span>
                       {isAdmin && (
@@ -267,55 +370,140 @@ export function HomeView({
                     </div>
                   ) : (
                     <div className="space-y-0">
-                      {visibleStops.map((item, idx) => {
+                      {visibleStops.map(({ item, status }, idx) => {
                         const isLastVisible = idx === visibleStops.length - 1;
-                        const markerColor =
+                        const prevEntry = idx > 0 ? visibleStops[idx - 1] : undefined;
+                        const nextEntry = !isLastVisible ? visibleStops[idx + 1] : undefined;
+                        const { phase, remainingMs, remainingPercent } = status;
+                        const isPast = phase === 'past';
+                        const isLive = phase === 'active' || phase === 'warning' || phase === 'critical';
+                        const isFirstPast = isPast && (!prevEntry || prevEntry.status.phase !== 'past');
+
+                        const defaultMarkerColor =
                           item.stopType === 'start'
                             ? 'bg-emerald-600'
                             : item.stopType === 'end'
                             ? 'bg-[#EA580C]'
                             : 'bg-[#0E7C86]';
+
+                        const markerColor =
+                          phase === 'critical'
+                            ? 'bg-red-600'
+                            : phase === 'warning'
+                            ? 'bg-amber-500'
+                            : phase === 'active'
+                            ? 'bg-emerald-500'
+                            : phase === 'past'
+                            ? 'bg-slate-300 dark:bg-slate-600'
+                            : defaultMarkerColor;
+
                         const typeLabel =
                           item.stopType === 'start'
                             ? 'Bắt đầu'
                             : item.stopType === 'end'
                             ? 'Kết thúc'
                             : 'Điểm dừng';
-                        const typeTextColor =
+
+                        const defaultTypeTextColor =
                           item.stopType === 'start'
                             ? 'text-emerald-700 dark:text-emerald-400'
                             : item.stopType === 'end'
                             ? 'text-orange-700 dark:text-orange-400'
                             : 'text-[#0E7C86] dark:text-[#22B8C7]';
 
+                        const typeTextColor =
+                          phase === 'critical'
+                            ? 'text-red-700 dark:text-red-300'
+                            : phase === 'warning'
+                            ? 'text-amber-700 dark:text-amber-300'
+                            : phase === 'active'
+                            ? 'text-emerald-700 dark:text-emerald-300'
+                            : phase === 'past'
+                            ? 'text-slate-400 dark:text-slate-500'
+                            : defaultTypeTextColor;
+
+                        const rowHighlightClass =
+                          phase === 'critical'
+                            ? 'rounded-xl px-3 py-2.5 -mx-1.5 mb-2 border animate-itinerary-alarm'
+                            : phase === 'warning'
+                            ? 'rounded-xl px-3 py-2.5 -mx-1.5 mb-2 bg-amber-50/90 dark:bg-amber-950/35 border border-amber-300/90 dark:border-amber-700/70'
+                            : phase === 'active'
+                            ? 'rounded-xl px-3 py-2.5 -mx-1.5 mb-2 bg-emerald-50/85 dark:bg-emerald-950/35 border border-emerald-300/80 dark:border-emerald-700/70'
+                            : phase === 'past'
+                            ? 'opacity-55'
+                            : '';
+
+                        const progressBarColor =
+                          phase === 'critical'
+                            ? 'bg-red-600 dark:bg-red-400'
+                            : phase === 'warning'
+                            ? 'bg-amber-500 dark:bg-amber-400'
+                            : 'bg-emerald-500 dark:bg-emerald-400';
+
+                        const progressTrackColor =
+                          phase === 'critical'
+                            ? 'bg-red-200/80 dark:bg-red-900/60'
+                            : phase === 'warning'
+                            ? 'bg-amber-200/70 dark:bg-amber-900/50'
+                            : 'bg-emerald-200/70 dark:bg-emerald-900/50';
+
                         const currentDay = (item.startTime || '').split('T')[0];
                         const prevDay =
-                          idx > 0 ? (visibleStops[idx - 1].startTime || '').split('T')[0] : '';
-                        const nextDay = !isLastVisible
-                          ? (visibleStops[idx + 1].startTime || '').split('T')[0]
-                          : '';
-                        const isNewDay = showDayHeaders && currentDay && currentDay !== prevDay;
-                        const isLastInDay = isLastVisible || (showDayHeaders && nextDay !== currentDay);
+                          prevEntry && prevEntry.status.phase !== 'past'
+                            ? (prevEntry.item.startTime || '').split('T')[0]
+                            : '';
+                        const nextDay =
+                          nextEntry && nextEntry.status.phase !== 'past'
+                            ? (nextEntry.item.startTime || '').split('T')[0]
+                            : '';
+                        const isNewDay =
+                          !isPast && showDayHeaders && currentDay && currentDay !== prevDay;
+                        const isLastInSection =
+                          isLastVisible ||
+                          (isPast && false) ||
+                          (!isPast && nextEntry?.status.phase === 'past') ||
+                          (!isPast && showDayHeaders && nextDay !== currentDay);
 
                         return (
                           <div key={item.id}>
                             {isNewDay && (
                               <div
                                 className={`text-[11px] font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500 tabular-nums ${
-                                  idx === 0 ? 'mb-2' : 'mt-3 mb-2 pt-2.5 border-t border-slate-100 dark:border-slate-800/80'
+                                  idx === 0
+                                    ? 'mb-2'
+                                    : 'mt-3 mb-2 pt-2.5 border-t border-slate-100 dark:border-slate-800/80'
                                 }`}
                               >
                                 Ngày {formatDateOnly(currentDay)}
                               </div>
                             )}
-                            <div className="flex gap-3">
+                            {isFirstPast && (
+                              <div
+                                className={`text-[11px] font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500 tabular-nums ${
+                                  idx === 0
+                                    ? 'mb-2'
+                                    : 'mt-3 mb-2 pt-2.5 border-t border-dashed border-slate-200 dark:border-slate-800'
+                                }`}
+                              >
+                                Đã qua ({pastStops.length})
+                              </div>
+                            )}
+                            <div className={`flex gap-3 transition-colors ${rowHighlightClass}`}>
                               {/* Đường timeline nối dọc */}
                               <div className="flex flex-col items-center pt-1.5 shrink-0 w-3.5">
-                                <span
-                                  className={`w-2.5 h-2.5 rounded-full ${markerColor} shrink-0`}
-                                  aria-hidden="true"
-                                />
-                                {!isLastInDay && (
+                                <span className="relative flex w-2.5 h-2.5 shrink-0" aria-hidden="true">
+                                  {(phase === 'active' || phase === 'critical') && (
+                                    <span
+                                      className={`absolute inline-flex h-full w-full rounded-full opacity-75 animate-ping ${
+                                        phase === 'critical' ? 'bg-red-500' : 'bg-emerald-400'
+                                      }`}
+                                    />
+                                  )}
+                                  <span
+                                    className={`relative inline-flex w-2.5 h-2.5 rounded-full ${markerColor}`}
+                                  />
+                                </span>
+                                {!isLastInSection && !isLive && (
                                   <span
                                     className="w-px flex-1 bg-slate-200 dark:bg-slate-700 my-1"
                                     aria-hidden="true"
@@ -323,71 +511,161 @@ export function HomeView({
                                 )}
                               </div>
 
-                            {/* Nội dung chặng */}
-                            <div
-                              className={`flex-1 min-w-0 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 ${
-                                isLastVisible ? 'pb-0.5' : 'pb-3'
-                              }`}
-                            >
-                              <div className="min-w-0">
-                                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
-                                  <span className={`font-semibold ${typeTextColor}`}>
-                                    {typeLabel}
-                                  </span>
-                                  <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
-                                    ·
-                                  </span>
-                                  <span className="text-slate-500 dark:text-slate-400 tabular-nums">
-                                    {formatItineraryRange(item.startTime, item.endTime)}
-                                  </span>
-                                </div>
-                                <p className="text-sm font-semibold text-slate-900 dark:text-white leading-snug mt-0.5">
-                                  {item.title}
-                                </p>
-                                <p className="text-xs text-slate-600 dark:text-slate-400 truncate mt-0.5">
-                                  {item.location}
-                                  {item.note ? ` · ${item.note}` : ''}
-                                </p>
-                              </div>
+                              {/* Nội dung chặng */}
+                              <div
+                                className={`flex-1 min-w-0 ${
+                                  isLive ? 'pb-0' : isLastVisible ? 'pb-0.5' : 'pb-3'
+                                }`}
+                              >
+                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                                  <div className="min-w-0">
+                                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                                      <span className={`font-semibold ${typeTextColor}`}>
+                                        {typeLabel}
+                                      </span>
+                                      <span
+                                        aria-hidden="true"
+                                        className="text-slate-300 dark:text-slate-600"
+                                      >
+                                        ·
+                                      </span>
+                                      <span
+                                        className={`tabular-nums ${
+                                          isPast
+                                            ? 'text-slate-400 dark:text-slate-500 line-through'
+                                            : phase === 'critical'
+                                            ? 'text-red-700 dark:text-red-200 font-medium'
+                                            : phase === 'warning'
+                                            ? 'text-amber-800 dark:text-amber-200 font-medium'
+                                            : phase === 'active'
+                                            ? 'text-emerald-800 dark:text-emerald-200 font-medium'
+                                            : 'text-slate-500 dark:text-slate-400'
+                                        }`}
+                                      >
+                                        {formatItineraryRange(item.startTime, item.endTime)}
+                                      </span>
+                                      {isLive && (
+                                        <span
+                                          className={`inline-flex items-center gap-1 font-bold tabular-nums ${
+                                            phase === 'critical'
+                                              ? 'text-red-700 dark:text-red-200'
+                                              : phase === 'warning'
+                                              ? 'text-amber-700 dark:text-amber-300'
+                                              : 'text-emerald-700 dark:text-emerald-300'
+                                          }`}
+                                        >
+                                          <Clock className="w-3 h-3 shrink-0" />
+                                          {phase === 'critical'
+                                            ? `Sắp hết giờ · còn ${formatRemainingDuration(remainingMs)} (${remainingPercent}%)`
+                                            : phase === 'warning'
+                                            ? `Còn ${formatRemainingDuration(remainingMs)} (${remainingPercent}%)`
+                                            : `Đang diễn ra · còn ${formatRemainingDuration(remainingMs)} (${remainingPercent}%)`}
+                                        </span>
+                                      )}
+                                      {isPast && (
+                                        <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500">
+                                          · Đã qua
+                                        </span>
+                                      )}
+                                    </div>
+                                    <p
+                                      className={`text-sm font-semibold leading-snug mt-0.5 ${
+                                        isPast
+                                          ? 'text-slate-400 dark:text-slate-500 line-through decoration-slate-400/80'
+                                          : phase === 'critical'
+                                          ? 'text-red-950 dark:text-red-50'
+                                          : phase === 'warning'
+                                          ? 'text-amber-950 dark:text-amber-50'
+                                          : phase === 'active'
+                                          ? 'text-emerald-950 dark:text-emerald-50'
+                                          : 'text-slate-900 dark:text-white'
+                                      }`}
+                                    >
+                                      {item.title}
+                                    </p>
+                                    <p
+                                      className={`text-xs truncate mt-0.5 ${
+                                        isPast
+                                          ? 'text-slate-400 dark:text-slate-500 line-through'
+                                          : phase === 'critical'
+                                          ? 'text-red-800/90 dark:text-red-200/85'
+                                          : phase === 'warning'
+                                          ? 'text-amber-900/80 dark:text-amber-200/80'
+                                          : phase === 'active'
+                                          ? 'text-emerald-900/80 dark:text-emerald-200/80'
+                                          : 'text-slate-600 dark:text-slate-400'
+                                      }`}
+                                    >
+                                      {item.location}
+                                      {item.note ? ` · ${item.note}` : ''}
+                                    </p>
+                                  </div>
 
-                              <div className="flex items-center gap-1 shrink-0">
-                                <a
-                                  href={buildMapsHref(item)}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="min-h-[34px] px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-teal-50 dark:hover:bg-teal-950/60 text-slate-700 dark:text-slate-200 hover:text-[#0E7C86] dark:hover:text-[#22B8C7] text-xs font-semibold flex items-center gap-1 transition-colors whitespace-nowrap"
-                                >
-                                  <Navigation className="w-3.5 h-3.5" />
-                                  <span>Định vị</span>
-                                </a>
-                                {isAdmin && (
-                                  <>
-                                    <button
-                                      type="button"
-                                      onClick={() => onEditItinerary(item)}
-                                      aria-label={`Sửa chặng ${item.title}`}
-                                      className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <a
+                                      href={buildMapsHref(item)}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors whitespace-nowrap ${
+                                        isPast
+                                          ? 'bg-slate-100/80 dark:bg-slate-800/60 text-slate-400 dark:text-slate-500 hover:text-slate-600 dark:hover:text-slate-300'
+                                          : phase === 'critical'
+                                          ? 'bg-white/90 dark:bg-red-950/80 text-red-700 dark:text-red-200 hover:bg-white'
+                                          : phase === 'warning'
+                                          ? 'bg-white/90 dark:bg-amber-950/70 text-amber-800 dark:text-amber-200 hover:bg-white'
+                                          : phase === 'active'
+                                          ? 'bg-white/90 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-200 hover:bg-white'
+                                          : 'bg-slate-100 dark:bg-slate-800 hover:bg-teal-50 dark:hover:bg-teal-950/60 text-slate-700 dark:text-slate-200 hover:text-[#0E7C86] dark:hover:text-[#22B8C7]'
+                                      }`}
                                     >
-                                      <Edit3 className="w-3.5 h-3.5" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => onDeleteItinerary(item)}
-                                      aria-label={`Xóa chặng ${item.title}`}
-                                      className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                    </button>
-                                  </>
+                                      <Navigation className="w-3.5 h-3.5" />
+                                      <span>Định vị</span>
+                                    </a>
+                                    {isAdmin && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          onClick={() => onEditItinerary(item)}
+                                          aria-label={`Sửa chặng ${item.title}`}
+                                          className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                                        >
+                                          <Edit3 className="w-3.5 h-3.5" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => onDeleteItinerary(item)}
+                                          aria-label={`Xóa chặng ${item.title}`}
+                                          className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
+                                        >
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        </button>
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {isLive && (
+                                  <div
+                                    className={`mt-2 h-1.5 w-full rounded-full overflow-hidden ${progressTrackColor}`}
+                                    role="progressbar"
+                                    aria-valuenow={remainingPercent}
+                                    aria-valuemin={0}
+                                    aria-valuemax={100}
+                                    aria-label={`Thời gian còn lại của chặng ${item.title}: ${remainingPercent}%`}
+                                  >
+                                    <div
+                                      className={`h-full rounded-full transition-all duration-500 ${progressBarColor}`}
+                                      style={{ width: `${remainingPercent}%` }}
+                                    />
+                                  </div>
                                 )}
                               </div>
-                            </div>
                             </div>
                           </div>
                         );
                       })}
 
-                      {(hiddenCount > 0 || (showAllStops && sortedStops.length > 3)) && (
+                      {(hiddenCount > 0 || (showAllStops && orderedStops.length > 3)) && (
                         <div className="pt-2 pl-6">
                           <button
                             type="button"
@@ -396,7 +674,7 @@ export function HomeView({
                           >
                             {showAllStops
                               ? 'Thu gọn bớt'
-                              : `Xem thêm ${hiddenCount} chặng nữa (${sortedStops.length})`}
+                              : `Xem thêm ${hiddenCount} chặng nữa (${orderedStops.length})`}
                           </button>
                         </div>
                       )}

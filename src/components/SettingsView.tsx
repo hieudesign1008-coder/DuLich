@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  CloudUpload,
   Download,
   FileSpreadsheet,
   ImageDown,
@@ -24,6 +25,10 @@ interface SettingsViewProps {
   state: AppState;
   summary: TripSummary;
   isAdmin: boolean;
+  adminEmail?: string | null;
+  isSyncingCloud?: boolean;
+  onSyncToCloud?: () => void;
+  onApplyDefaultItinerary?: () => void;
   onRequestAdmin: () => void;
   onLogoutAdmin: () => void;
   onUpdateSettings: (partial: Partial<TripSettings>, logSummary: string) => void;
@@ -36,6 +41,10 @@ export function SettingsView({
   state,
   summary,
   isAdmin,
+  adminEmail,
+  isSyncingCloud = false,
+  onSyncToCloud,
+  onApplyDefaultItinerary,
   onRequestAdmin,
   onLogoutAdmin,
   onUpdateSettings,
@@ -543,24 +552,59 @@ export function SettingsView({
         </div>
 
         {isAdmin && (
-          <div className="pt-4 border-t border-slate-100 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <button
-              type="button"
-              onClick={onResetSample}
-              className="min-h-[46px] px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <RotateCcw className="w-4 h-4" />
-              <span>Khôi phục dữ liệu mẫu</span>
-            </button>
+          <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
+            {(onSyncToCloud || onApplyDefaultItinerary) && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {onSyncToCloud && (
+                  <button
+                    type="button"
+                    disabled={isSyncingCloud}
+                    onClick={onSyncToCloud}
+                    className="min-h-[46px] px-4 py-2.5 rounded-xl bg-[#0E7C86] hover:bg-[#0C636C] disabled:opacity-60 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <CloudUpload className="w-4 h-4 shrink-0" />
+                    <span>
+                      {isSyncingCloud ? 'Đang đồng bộ...' : 'Đồng bộ toàn bộ lên Cloud'}
+                    </span>
+                  </button>
+                )}
+                {onApplyDefaultItinerary && (
+                  <button
+                    type="button"
+                    disabled={isSyncingCloud}
+                    onClick={onApplyDefaultItinerary}
+                    className="min-h-[46px] px-4 py-2.5 rounded-xl bg-teal-50 dark:bg-teal-950/60 hover:bg-teal-100 dark:hover:bg-teal-900/60 disabled:opacity-60 text-[#0E7C86] dark:text-[#34D1DF] text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <RotateCcw className="w-4 h-4 shrink-0" />
+                    <span>Nạp lộ trình 12/12 – 13/12</span>
+                  </button>
+                )}
+              </div>
+            )}
+            {adminEmail && (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Đang đồng bộ tự động qua tài khoản quản trị: <strong>{adminEmail}</strong>
+              </p>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={onResetSample}
+                className="min-h-[46px] px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <RotateCcw className="w-4 h-4" />
+                <span>Khôi phục dữ liệu mẫu</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={onClearAllData}
-              className="min-h-[46px] px-4 py-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 dark:hover:bg-rose-900/40 text-rose-600 dark:text-rose-400 text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <Trash2 className="w-4 h-4" />
-              <span>Xóa toàn bộ dữ liệu</span>
-            </button>
+              <button
+                type="button"
+                onClick={onClearAllData}
+                className="min-h-[46px] px-4 py-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 dark:hover:bg-rose-900/40 text-rose-600 dark:text-rose-400 text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>Xóa toàn bộ dữ liệu</span>
+              </button>
+            </div>
           </div>
         )}
       </div>

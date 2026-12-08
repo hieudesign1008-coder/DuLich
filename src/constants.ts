@@ -1,6 +1,9 @@
 import { AppState, ExpenseCategory } from './types';
 
 export const STORAGE_KEY = 'kehoach_dulich_chung_v1';
+export const THEME_STORAGE_KEY = 'kehoach_dulich_theme_v1';
+export const DEFAULT_TRIP_ID = 'main';
+export const BOOTSTRAP_ADMIN_EMAIL = 'panpro202620262026@gmail.com';
 export const FUND_PAYER_ID = '__fund__';
 export const FUND_PAYER_LABEL = 'Trả từ tiền quỹ';
 
@@ -123,37 +126,73 @@ export const DEFAULT_ITINERARY: AppState['itinerary'] = [
   {
     id: 'iti-1',
     title: 'Tập trung & xuất phát',
-    startTime: '2026-12-18T06:30',
-    endTime: '2026-12-18T07:00',
+    startTime: '2026-12-12T05:30',
+    endTime: '2026-12-12T06:00',
     location: 'Cam Lâm, Khánh Hòa',
-    note: 'Kiểm tra hành lý, đổ đầy xăng trước khi lên đèo',
+    note: 'Kiểm tra hành lý, chuẩn bị tư trang cá nhân, mang thuốc say xe nếu cần',
     stopType: 'start',
   },
   {
     id: 'iti-2',
-    title: 'Ăn trưa & nghỉ chân',
-    startTime: '2026-12-18T11:30',
-    endTime: '2026-12-18T13:00',
-    location: 'Quán Cơm Niêu, TP. Đà Lạt',
-    note: 'Đặt sẵn bàn cho 3 gia đình',
+    title: 'Ăn sáng & nghỉ chân',
+    startTime: '2026-12-12T06:00',
+    endTime: '2026-12-12T06:30',
+    location: 'Ăn sáng tự túc',
+    note: 'Trẻ Em dễ ói trên xe, mọi người cân nhắc cho con ăn uống nhé',
     stopType: 'stop',
   },
   {
     id: 'iti-3',
-    title: 'Nhận phòng Homestay & tham quan',
-    startTime: '2026-12-18T14:00',
-    endTime: '2026-12-18T17:30',
-    location: 'Thác Datanla, Phường 3, Đà Lạt',
-    note: 'Trẻ em dưới 1m2 miễn phí vé',
+    title: 'Dừng Giữa Đường nghỉ ngơi',
+    startTime: '2026-12-12T08:00',
+    endTime: '2026-12-12T08:45',
+    location: 'Tìm Chỗ nào Chill mát mẻ dừng xe nghỉ ngơi',
+    note: 'Anh em tranh thủ làm miếng nước, cafe, vệ sinh...',
     stopType: 'stop',
   },
   {
     id: 'iti-4',
-    title: 'Trả phòng & trở về kết thúc chuyến',
-    startTime: '2026-12-20T12:00',
-    endTime: '2026-12-20T16:30',
-    location: 'Cam Lâm, Khánh Hòa',
-    note: 'Mua quà đặc sản trước khi rời Đà Lạt',
+    title: 'Ăn Trưa tại Đà Lạt',
+    startTime: '2026-12-12T11:00',
+    endTime: '2026-12-12T11:59',
+    location: 'Sẽ tìm quán sau',
+    note: 'Mọi người tranh thủ Ăn Trưa tại Đà Lạt và sau đó nhận phòng',
+    stopType: 'stop',
+  },
+  {
+    id: 'iti-5',
+    title: 'Nhận Phòng, Check in',
+    startTime: '2026-12-12T12:00',
+    endTime: '2026-12-12T12:20',
+    location: 'Sakura Home Đà Lạt',
+    note: 'Mọi người tranh thủ tắm rửa nghỉ ngơi',
+    stopType: 'stop',
+  },
+  {
+    id: 'iti-6',
+    title: 'Tập Trung ăn sáng',
+    startTime: '2026-12-13T08:00',
+    endTime: '2026-12-13T09:55',
+    location: 'Địa điểm cập nhật sau',
+    note: 'Mọi người tập trung ăn sáng sau đó đi tham quan vài địa điểm',
+    stopType: 'stop',
+  },
+  {
+    id: 'iti-7',
+    title: 'Trả phòng & chuẩn bị kết thúc chuyến',
+    startTime: '2026-12-13T11:45',
+    endTime: '2026-12-13T12:00',
+    location: 'Sakura Home Đà Lạt',
+    note: 'Mọi người tranh thủ kiểm tra tư trang, hành lý chuẩn bị trả phòng',
+    stopType: 'stop',
+  },
+  {
+    id: 'iti-8',
+    title: 'Ăn trưa chuẩn bị về lại Khánh Hòa',
+    startTime: '2026-12-13T12:00',
+    endTime: '2026-12-13T13:30',
+    location: 'Sẽ cung cấp địa điểm sau',
+    note: 'Mọi người tranh thủ dùng buổi trưa, sau đó chúng ta lên xe về lại Nha Trang',
     stopType: 'end',
   },
 ];
@@ -240,8 +279,8 @@ export function createSampleState(): AppState {
   return {
     settings: {
       tripName: 'Du lịch Đà Lạt — Cuối tuần gắn kết',
-      startDate: '2026-12-18',
-      endDate: '2026-12-20',
+      startDate: '2026-12-12',
+      endDate: '2026-12-13',
       location: 'TP. Đà Lạt, Lâm Đồng',
       adultWeight: 1,
       childWeight: 0.25,

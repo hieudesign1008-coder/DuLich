@@ -3,8 +3,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
+import {
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'firebase/auth';
+import { doc, getDoc } from 'firebase/firestore';
 import {
   Home,
   Lock,
@@ -37,6 +44,7 @@ import {
   Family,
   ItineraryItem,
   QrAccount,
+  SettlementStatus,
   TabKey,
   TripSettings,
 } from './types';
@@ -47,6 +55,30 @@ import {
   createId,
   formatVND,
 } from './utils/calculations';
+import {
+  auth,
+  BOOTSTRAPPED_ADMIN_EMAIL,
+  db,
+  googleProvider,
+} from './firebase';
+import {
+  deleteAdvanceCloud,
+  deleteExpenseCloud,
+  deleteFamilyCascadeCloud,
+  deleteItineraryCloud,
+  replaceFullTripCloud,
+  replaceItineraryOnlyCloud,
+  saveAdvanceCloud,
+  saveExpenseCloud,
+  saveFamilyCloud,
+  saveItineraryCloud,
+  savePrivatePinCloud,
+  saveQrAccountsCloud,
+  saveSettlementCloud,
+  saveTripSettingsCloud,
+  subscribeToPrivateConfig,
+  subscribeToSharedTrip,
+} from './services/tripSync';
 import { HomeView } from './components/HomeView';
 import { ExpensesView } from './components/ExpensesView';
 import { QrView } from './components/QrView';
@@ -69,19 +101,36 @@ interface ToastState {
 
 const MIGRATION_KEY = 'kehoach_dulich_migrated_agribank_v2';
 const FAMILIES_MIGRATION_KEY = 'kehoach_dulich_migrated_families_v3';
+const ITINERARY_1212_MIGRATION_KEY = 'kehoach_dulich_migrated_iti_1212_v4';
+const THEME_STORAGE_KEY = 'kehoach_dulich_theme';
+const ADMIN_SESSION_KEY = 'kehoach_dulich_admin_session';
+
+function readSavedTheme(): 'light' | 'dark' | null {
+  try {
+    const val = localStorage.getItem(THEME_STORAGE_KEY);
+    return val === 'dark' || val === 'light' ? val : null;
+  } catch {
+    return null;
+  }
+}
 
 function loadInitialState(): AppState {
+  const savedTheme = readSavedTheme();
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) {
       localStorage.setItem(MIGRATION_KEY, '1');
       localStorage.setItem(FAMILIES_MIGRATION_KEY, '1');
-      return createSampleState();
+      localStorage.setItem(ITINERARY_1212_MIGRATION_KEY, '1');
+      const fresh = createSampleState();
+      if (savedTheme) fresh.settings.theme = savedTheme;
+      return fresh;
     }
     const parsed = JSON.parse(raw) as Partial<AppState>;
     const fallback = createSampleState();
     const needsMigration = !localStorage.getItem(MIGRATION_KEY);
     const needsFamiliesMigration = !localStorage.getItem(FAMILIES_MIGRATION_KEY);
+    const needsItinerary1212Migration = !localStorage.getItem(ITINERARY_1212_MIGRATION_KEY);
 
     let families = Array.isArray(parsed.families) ? parsed.families : fallback.families;
     let advances = Array.isArray(parsed.advances) ? parsed.advances : fallback.advances;
@@ -90,7 +139,14 @@ function loadInitialState(): AppState {
       ? parsed.qrAccounts
       : fallback.qrAccounts;
     let settings: TripSettings = { ...fallback.settings, ...(parsed.settings || {}) };
+    if (savedTheme) {
+      settings = { ...settings, theme: savedTheme };
+    }
     let logs = Array.isArray(parsed.logs) ? parsed.logs : fallback.logs;
+    const settlements =
+      parsed.settlements && typeof parsed.settlements === 'object'
+        ? parsed.settlements
+        : {};
 
     if (needsMigration) {
       const hasOldSampleQr = qrAccounts.some(
@@ -157,9 +213,17 @@ function loadInitialState(): AppState {
       localStorage.setItem(FAMILIES_MIGRATION_KEY, '1');
     }
 
-    const itinerary = Array.isArray(parsed.itinerary)
+    let itinerary = Array.isArray(parsed.itinerary)
       ? parsed.itinerary
       : DEFAULT_ITINERARY.map((item) => ({ ...item }));
+
+    if (needsItinerary1212Migration) {
+      itinerary = DEFAULT_ITINERARY.map((item) => ({ ...item }));
+      if (!settings.startDate || settings.startDate.includes('-12-18')) {
+        settings = { ...settings, startDate: '2026-12-12', endDate: '2026-12-13' };
+      }
+      localStorage.setItem(ITINERARY_1212_MIGRATION_KEY, '1');
+    }
 
     return {
       families,
@@ -167,57 +231,87 @@ function loadInitialState(): AppState {
       expenses,
       qrAccounts,
       itinerary,
+      settlements,
       settings,
       logs,
     };
   } catch {
-    return createSampleState();
+    const fresh = createSampleState();
+    if (savedTheme) fresh.settings.theme = savedTheme;
+    return fresh;
   }
 }
 
-const ADMIN_SESSION_KEY = 'kehoach_dulich_admin_session';
+async function checkIsVerifiedAdmin(user: User | null): Promise<boolean> {
+  if (!user) return false;
+  if (
+    user.emailVerified &&
+    user.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()
+  ) {
+    return true;
+  }
+  try {
+    const snap = await getDoc(doc(db, 'admins', user.uid));
+    return snap.exists();
+  } catch {
+    return false;
+  }
+}
+
+function makeLogEntry(
+  action: AuditLog['action'],
+  entity: AuditLog['entity'],
+  logSummary: string
+): AuditLog {
+  return {
+    id: createId('log'),
+    timestamp: new Date().toISOString(),
+    action,
+    entity,
+    summary: logSummary,
+  };
+}
 
 export default function App() {
   const [state, setState] = useState<AppState>(loadInitialState);
+  const stateRef = useRef<AppState>(state);
+  stateRef.current = state;
+
   const [activeTab, setActiveTab] = useState<TabKey>('home');
   const [expenseCategoryFilter, setExpenseCategoryFilter] = useState<
     ExpenseCategory | 'all'
   >('all');
-  const [isAdmin, setIsAdmin] = useState<boolean>(() => {
+
+  // Firebase Auth & Admin verification
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [isVerifiedAdminUser, setIsVerifiedAdminUser] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [adminUnlocked, setAdminUnlocked] = useState<boolean>(() => {
     try {
       return sessionStorage.getItem(ADMIN_SESSION_KEY) === '1';
     } catch {
       return false;
     }
   });
+  const isAdmin = isVerifiedAdminUser && adminUnlocked;
   const [showAdminPinModal, setShowAdminPinModal] = useState(false);
 
-  const unlockAdmin = () => {
-    setIsAdmin(true);
-    setShowAdminPinModal(false);
-    try {
-      sessionStorage.setItem(ADMIN_SESSION_KEY, '1');
-    } catch {
-      // ignore
-    }
-    showToast('Đã mở quyền quản trị (Admin)');
-  };
-
-  const lockAdmin = () => {
-    setIsAdmin(false);
-    setShowQuickAdd(false);
-    setFamilyModal({ open: false, editing: null });
-    setAdvanceModal({ open: false, editing: null });
-    setExpenseModal({ open: false, editing: null });
-    setItineraryModal({ open: false, editing: null });
-    setConfirmState(null);
-    try {
-      sessionStorage.removeItem(ADMIN_SESSION_KEY);
-    } catch {
-      // ignore
-    }
-    showToast('Đã khóa về chế độ Xem (Gia đình)');
-  };
+  // Cloud sync state
+  const [cloudRootChecked, setCloudRootChecked] = useState(false);
+  const [cloudExists, setCloudExists] = useState(false);
+  const cloudExistsRef = useRef(false);
+  const hasSeededRef = useRef(false);
+  const [isSyncingCloud, setIsSyncingCloud] = useState(false);
+  const pendingCloudRef = useRef<{
+    families?: Family[];
+    advances?: Advance[];
+    expenses?: Expense[];
+    itinerary?: ItineraryItem[];
+    qrAccounts?: QrAccount[];
+    settlements?: Record<string, SettlementStatus>;
+    logs?: AuditLog[];
+  }>({});
 
   // Modals
   const [showQuickAdd, setShowQuickAdd] = useState(false);
@@ -251,25 +345,272 @@ export default function App() {
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimer = useRef<number | null>(null);
 
-  const showToast = (message: string, undoSnapshot?: AppState) => {
+  const showToast = useCallback((message: string, undoSnapshot?: AppState) => {
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     setToast({ id: Date.now(), message, undoSnapshot });
     toastTimer.current = window.setTimeout(
       () => setToast(null),
       undoSnapshot ? 6000 : 2800
     );
+  }, []);
+
+  const runCloudWrite = useCallback(
+    async (task: () => Promise<void>, fallbackMessage = 'Không thể đồng bộ lên đám mây.') => {
+      try {
+        await task();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+        if (msg.includes('quota') || msg.includes('resource-exhausted')) {
+          showToast('Hạn mức lưu trữ hôm nay đã đầy — dữ liệu sẽ đồng bộ lại khi hạn mức đặt lại.');
+        } else if (msg.includes('permission') || msg.includes('insufficient')) {
+          showToast('Tài khoản hiện tại chưa được cấp quyền ghi dữ liệu Admin.');
+        } else {
+          showToast(fallbackMessage);
+        }
+      }
+    },
+    [showToast]
+  );
+
+  // Monitor Firebase Auth state
+  useEffect(() => {
+    let active = true;
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      if (!active) return;
+      setFirebaseUser(user);
+      if (!user) {
+        setIsVerifiedAdminUser(false);
+        return;
+      }
+      const verified = await checkIsVerifiedAdmin(user);
+      if (!active) return;
+      setIsVerifiedAdminUser(verified);
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, []);
+
+  // Subscribe to shared public trip in real time (no login required to view)
+  useEffect(() => {
+    const unsub = subscribeToSharedTrip({
+      onTripRoot: (exists, remoteSettings) => {
+        setCloudRootChecked(true);
+        cloudExistsRef.current = exists;
+        setCloudExists(exists);
+        if (!exists) return;
+
+        const buffered = pendingCloudRef.current;
+        pendingCloudRef.current = {};
+
+        setState((prev) => ({
+          ...prev,
+          ...(buffered.families ? { families: buffered.families } : {}),
+          ...(buffered.advances ? { advances: buffered.advances } : {}),
+          ...(buffered.expenses ? { expenses: buffered.expenses } : {}),
+          ...(buffered.itinerary ? { itinerary: buffered.itinerary } : {}),
+          ...(buffered.qrAccounts ? { qrAccounts: buffered.qrAccounts } : {}),
+          ...(buffered.settlements ? { settlements: buffered.settlements } : {}),
+          ...(buffered.logs ? { logs: buffered.logs } : {}),
+          settings: remoteSettings
+            ? {
+                ...prev.settings,
+                ...remoteSettings,
+                // Keep device-local theme & private PIN intact
+                theme: prev.settings.theme,
+                adminPin: prev.settings.adminPin,
+                hasCustomPin: prev.settings.hasCustomPin,
+              }
+            : prev.settings,
+        }));
+      },
+      onFamilies: (families) => {
+        if (!cloudExistsRef.current) {
+          pendingCloudRef.current.families = families;
+          return;
+        }
+        setState((prev) => ({ ...prev, families }));
+      },
+      onAdvances: (advances) => {
+        if (!cloudExistsRef.current) {
+          pendingCloudRef.current.advances = advances;
+          return;
+        }
+        setState((prev) => ({ ...prev, advances }));
+      },
+      onExpenses: (expenses) => {
+        if (!cloudExistsRef.current) {
+          pendingCloudRef.current.expenses = expenses;
+          return;
+        }
+        setState((prev) => ({ ...prev, expenses }));
+      },
+      onItinerary: (itinerary) => {
+        if (!cloudExistsRef.current) {
+          pendingCloudRef.current.itinerary = itinerary;
+          return;
+        }
+        setState((prev) => ({ ...prev, itinerary }));
+      },
+      onQrAccounts: (qrAccounts) => {
+        if (!cloudExistsRef.current) {
+          pendingCloudRef.current.qrAccounts = qrAccounts;
+          return;
+        }
+        setState((prev) => ({ ...prev, qrAccounts }));
+      },
+      onSettlements: (settlements) => {
+        if (!cloudExistsRef.current) {
+          pendingCloudRef.current.settlements = settlements;
+          return;
+        }
+        setState((prev) => ({ ...prev, settlements }));
+      },
+      onLogs: (logs) => {
+        if (!cloudExistsRef.current) {
+          pendingCloudRef.current.logs = logs;
+          return;
+        }
+        setState((prev) => ({ ...prev, logs }));
+      },
+    });
+    return () => unsub();
+  }, []);
+
+  // Subscribe to private admin PIN config ONLY when verified Admin is signed in
+  useEffect(() => {
+    if (!isVerifiedAdminUser) return;
+    const unsub = subscribeToPrivateConfig((adminPin, hasCustomPin) => {
+      setState((prev) => ({
+        ...prev,
+        settings: { ...prev.settings, adminPin, hasCustomPin },
+      }));
+    });
+    return () => unsub();
+  }, [isVerifiedAdminUser]);
+
+  // One-time initial seed when Admin signs in for the first time and Cloud is empty
+  useEffect(() => {
+    if (!isVerifiedAdminUser || !cloudRootChecked || cloudExists || hasSeededRef.current) {
+      return;
+    }
+    hasSeededRef.current = true;
+    setIsSyncingCloud(true);
+    const seedState = stateRef.current;
+    replaceFullTripCloud(seedState, false)
+      .then(() => {
+        showToast('Đã khởi tạo & đồng bộ dữ liệu chuyến đi lên đám mây');
+      })
+      .catch((err) => {
+        hasSeededRef.current = false;
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        if (msg.includes('quota') || msg.includes('resource-exhausted')) {
+          showToast('Hạn mức lưu trữ hôm nay đã đầy, vui lòng thử lại sau.');
+        } else {
+          showToast('Chưa thể tự động đồng bộ lần đầu — hãy bấm Đồng bộ trong Cài đặt.');
+        }
+      })
+      .finally(() => {
+        setIsSyncingCloud(false);
+      });
+  }, [isVerifiedAdminUser, cloudRootChecked, cloudExists, showToast]);
+
+  const unlockAdmin = () => {
+    setAdminUnlocked(true);
+    setShowAdminPinModal(false);
+    try {
+      sessionStorage.setItem(ADMIN_SESSION_KEY, '1');
+    } catch {
+      // ignore
+    }
+    showToast('Đã mở quyền quản trị (Admin)');
   };
 
-  // Persist to localStorage automatically
+  const lockAdmin = () => {
+    setAdminUnlocked(false);
+    setShowQuickAdd(false);
+    setFamilyModal({ open: false, editing: null });
+    setAdvanceModal({ open: false, editing: null });
+    setExpenseModal({ open: false, editing: null });
+    setItineraryModal({ open: false, editing: null });
+    setConfirmState(null);
+    try {
+      sessionStorage.removeItem(ADMIN_SESSION_KEY);
+    } catch {
+      // ignore
+    }
+    showToast('Đã khóa về chế độ Xem (Gia đình)');
+  };
+
+  const handleGoogleAdminSignIn = async () => {
+    setAuthBusy(true);
+    setAuthError('');
+    try {
+      const cred = await signInWithPopup(auth, googleProvider);
+      const verified = await checkIsVerifiedAdmin(cred.user);
+      setFirebaseUser(cred.user);
+      setIsVerifiedAdminUser(verified);
+      if (verified) {
+        setAdminUnlocked(true);
+        setShowAdminPinModal(false);
+        try {
+          sessionStorage.setItem(ADMIN_SESSION_KEY, '1');
+        } catch {
+          // ignore
+        }
+        showToast('Đã đăng nhập Admin & bật đồng bộ đám mây');
+      }
+    } catch (err: unknown) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setAuthError('');
+      } else if (code === 'auth/popup-blocked') {
+        setAuthError('Trình duyệt đang chặn cửa sổ bật lên (popup). Hãy cho phép popup rồi thử lại.');
+      } else {
+        setAuthError('Đăng nhập Google thất bại. Vui lòng thử lại.');
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSignOutGoogle = async () => {
+    try {
+      await signOut(auth);
+    } catch {
+      // ignore
+    }
+    setFirebaseUser(null);
+    setIsVerifiedAdminUser(false);
+    setAdminUnlocked(false);
+    setShowQuickAdd(false);
+    setFamilyModal({ open: false, editing: null });
+    setAdvanceModal({ open: false, editing: null });
+    setExpenseModal({ open: false, editing: null });
+    setItineraryModal({ open: false, editing: null });
+    setConfirmState(null);
+    try {
+      sessionStorage.removeItem(ADMIN_SESSION_KEY);
+    } catch {
+      // ignore
+    }
+    showToast('Đã đăng xuất tài khoản Google Admin');
+  };
+
+  // Keep localStorage as a fast local cache
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch {
-      showToast('Bộ nhớ trình duyệt gần đầy, hãy xóa bớt ảnh hóa đơn lớn.');
+      // ignore quota errors in local cache when cloud is active
     }
   }, [state]);
 
-  // Sync Tailwind v4 .dark class on <html>
+  // Sync Tailwind v4 .dark class on <html> and save theme locally per device
   useEffect(() => {
     const root = document.documentElement;
     if (state.settings.theme === 'dark') {
@@ -277,42 +618,35 @@ export default function App() {
     } else {
       root.classList.remove('dark');
     }
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, state.settings.theme);
+    } catch {
+      // ignore
+    }
   }, [state.settings.theme]);
 
   const summary = useMemo(() => calculateSummary(state), [state]);
 
-  const appendLog = (
-    prevLogs: AuditLog[],
-    action: AuditLog['action'],
-    entity: AuditLog['entity'],
-    logSummary: string
-  ): AuditLog[] => {
-    const entry: AuditLog = {
-      id: createId('log'),
-      timestamp: new Date().toISOString(),
-      action,
-      entity,
-      summary: logSummary,
-    };
-    return [entry, ...prevLogs].slice(0, 120);
-  };
-
   // Handlers: Families
   const handleSaveFamily = (family: Family, isEdit: boolean) => {
+    const log = makeLogEntry(
+      isEdit ? 'edit' : 'add',
+      'family',
+      isEdit
+        ? `Cập nhật ${family.name} (${family.adults} lớn, ${family.children} nhỏ)`
+        : `Thêm ${family.name} (${family.adults} lớn, ${family.children} nhỏ)`
+    );
+    const existingIdx = state.families.findIndex((f) => f.id === family.id);
+    const order = isEdit && existingIdx >= 0 ? existingIdx : state.families.length;
+
     setState((prev) => ({
       ...prev,
       families: isEdit
         ? prev.families.map((f) => (f.id === family.id ? family : f))
         : [...prev.families, family],
-      logs: appendLog(
-        prev.logs,
-        isEdit ? 'edit' : 'add',
-        'family',
-        isEdit
-          ? `Cập nhật ${family.name} (${family.adults} lớn, ${family.children} nhỏ)`
-          : `Thêm ${family.name} (${family.adults} lớn, ${family.children} nhỏ)`
-      ),
+      logs: [log, ...prev.logs].slice(0, 120),
     }));
+    void runCloudWrite(() => saveFamilyCloud(family, order, log));
     setFamilyModal({ open: false, editing: null });
     showToast(isEdit ? `Đã cập nhật ${family.name}` : `Đã thêm ${family.name}`);
   };
@@ -322,66 +656,69 @@ export default function App() {
     field: 'adults' | 'children',
     delta: number
   ) => {
-    setState((prev) => {
-      const target = prev.families.find((f) => f.id === familyId);
-      if (!target) return prev;
-      const nextVal = Math.max(0, target[field] + delta);
-      if (nextVal === target[field]) return prev;
-      const updated = { ...target, [field]: nextVal };
-      return {
-        ...prev,
-        families: prev.families.map((f) => (f.id === familyId ? updated : f)),
-        logs: appendLog(
-          prev.logs,
-          'edit',
-          'family',
-          `Điều chỉnh ${updated.name}: ${updated.adults} lớn, ${updated.children} nhỏ`
-        ),
-      };
-    });
+    const idx = state.families.findIndex((f) => f.id === familyId);
+    const target = idx >= 0 ? state.families[idx] : undefined;
+    if (!target) return;
+    const nextVal = Math.max(0, target[field] + delta);
+    if (nextVal === target[field]) return;
+    const updated: Family = { ...target, [field]: nextVal };
+    const log = makeLogEntry(
+      'edit',
+      'family',
+      `Điều chỉnh ${updated.name}: ${updated.adults} lớn, ${updated.children} nhỏ`
+    );
+
+    setState((prev) => ({
+      ...prev,
+      families: prev.families.map((f) => (f.id === familyId ? updated : f)),
+      logs: [log, ...prev.logs].slice(0, 120),
+    }));
+    void runCloudWrite(() => saveFamilyCloud(updated, idx, log));
   };
 
   const handleToggleRoom = (familyId: string) => {
-    setState((prev) => {
-      const target = prev.families.find((f) => f.id === familyId);
-      if (!target) return prev;
-      const nextHasRoom = !target.hasRoom;
-      const nextRooms = nextHasRoom ? Math.max(1, target.rooms || 1) : 0;
-      const updated: Family = { ...target, hasRoom: nextHasRoom, rooms: nextRooms };
-      return {
-        ...prev,
-        families: prev.families.map((f) => (f.id === familyId ? updated : f)),
-        logs: appendLog(
-          prev.logs,
-          'edit',
-          'family',
-          nextHasRoom
-            ? `Đánh dấu ${updated.name} có phòng lưu trú (${nextRooms} phòng)`
-            : `Bỏ chia tiền lưu trú cho ${updated.name}`
-        ),
-      };
-    });
+    const idx = state.families.findIndex((f) => f.id === familyId);
+    const target = idx >= 0 ? state.families[idx] : undefined;
+    if (!target) return;
+    const nextHasRoom = !target.hasRoom;
+    const nextRooms = nextHasRoom ? Math.max(1, target.rooms || 1) : 0;
+    const updated: Family = { ...target, hasRoom: nextHasRoom, rooms: nextRooms };
+    const log = makeLogEntry(
+      'edit',
+      'family',
+      nextHasRoom
+        ? `Đánh dấu ${updated.name} có phòng lưu trú (${nextRooms} phòng)`
+        : `Bỏ chia tiền lưu trú cho ${updated.name}`
+    );
+
+    setState((prev) => ({
+      ...prev,
+      families: prev.families.map((f) => (f.id === familyId ? updated : f)),
+      logs: [log, ...prev.logs].slice(0, 120),
+    }));
+    void runCloudWrite(() => saveFamilyCloud(updated, idx, log));
   };
 
   const handleAdjustRooms = (familyId: string, delta: number) => {
-    setState((prev) => {
-      const target = prev.families.find((f) => f.id === familyId);
-      if (!target || !target.hasRoom) return prev;
-      const currentRooms = Math.max(1, target.rooms || 1);
-      const nextRooms = Math.max(1, Math.min(20, currentRooms + delta));
-      if (nextRooms === currentRooms) return prev;
-      const updated: Family = { ...target, hasRoom: true, rooms: nextRooms };
-      return {
-        ...prev,
-        families: prev.families.map((f) => (f.id === familyId ? updated : f)),
-        logs: appendLog(
-          prev.logs,
-          'edit',
-          'family',
-          `Điều chỉnh số phòng ${updated.name}: ${nextRooms} phòng`
-        ),
-      };
-    });
+    const idx = state.families.findIndex((f) => f.id === familyId);
+    const target = idx >= 0 ? state.families[idx] : undefined;
+    if (!target || !target.hasRoom) return;
+    const currentRooms = Math.max(1, target.rooms || 1);
+    const nextRooms = Math.max(1, Math.min(20, currentRooms + delta));
+    if (nextRooms === currentRooms) return;
+    const updated: Family = { ...target, hasRoom: true, rooms: nextRooms };
+    const log = makeLogEntry(
+      'edit',
+      'family',
+      `Điều chỉnh số phòng ${updated.name}: ${nextRooms} phòng`
+    );
+
+    setState((prev) => ({
+      ...prev,
+      families: prev.families.map((f) => (f.id === familyId ? updated : f)),
+      logs: [log, ...prev.logs].slice(0, 120),
+    }));
+    void runCloudWrite(() => saveFamilyCloud(updated, idx, log));
   };
 
   const handleDeleteFamily = (family: Family) => {
@@ -390,7 +727,15 @@ export default function App() {
       description:
         'Các khoản ứng và khoản chi gắn với gia đình này cũng sẽ bị xóa. Bạn có thể bấm Hoàn tác ngay sau khi xóa.',
       onConfirm: () => {
-        const snapshot = state;
+        const snapshot = stateRef.current;
+        const advanceIds = snapshot.advances
+          .filter((a) => a.familyId === family.id)
+          .map((a) => a.id);
+        const expenseIds = snapshot.expenses
+          .filter((e) => e.familyId === family.id)
+          .map((e) => e.id);
+        const log = makeLogEntry('delete', 'family', `Đã xóa ${family.name}`);
+
         setState((prev) => {
           const nextSettlements = { ...(prev.settlements || {}) };
           delete nextSettlements[family.id];
@@ -400,9 +745,12 @@ export default function App() {
             advances: prev.advances.filter((a) => a.familyId !== family.id),
             expenses: prev.expenses.filter((e) => e.familyId !== family.id),
             settlements: nextSettlements,
-            logs: appendLog(prev.logs, 'delete', 'family', `Đã xóa ${family.name}`),
+            logs: [log, ...prev.logs].slice(0, 120),
           };
         });
+        void runCloudWrite(() =>
+          deleteFamilyCascadeCloud(family.id, advanceIds, expenseIds, log)
+        );
         setConfirmState(null);
         showToast(`Đã xóa ${family.name}`, snapshot);
       },
@@ -415,20 +763,22 @@ export default function App() {
       state.families.find((f) => f.id === advance.familyId)?.name || 'Không rõ';
     const isWithdraw = advance.type === 'withdraw';
     const typeLabel = isWithdraw ? 'khoản trích từ quỹ' : 'khoản ứng';
+    const log = makeLogEntry(
+      isEdit ? 'edit' : 'add',
+      'advance',
+      isEdit
+        ? `Sửa ${typeLabel} ${formatVND(advance.amount)} — ${famName}`
+        : `${isWithdraw ? 'Trích từ quỹ' : 'Thêm khoản ứng'} ${formatVND(advance.amount)} — ${famName}`
+    );
+
     setState((prev) => ({
       ...prev,
       advances: isEdit
         ? prev.advances.map((a) => (a.id === advance.id ? advance : a))
         : [advance, ...prev.advances],
-      logs: appendLog(
-        prev.logs,
-        isEdit ? 'edit' : 'add',
-        'advance',
-        isEdit
-          ? `Sửa ${typeLabel} ${formatVND(advance.amount)} — ${famName}`
-          : `${isWithdraw ? 'Trích từ quỹ' : 'Thêm khoản ứng'} ${formatVND(advance.amount)} — ${famName}`
-      ),
+      logs: [log, ...prev.logs].slice(0, 120),
     }));
+    void runCloudWrite(() => saveAdvanceCloud(advance, log));
     setAdvanceModal({ open: false, editing: null });
     showToast(
       isEdit
@@ -446,17 +796,18 @@ export default function App() {
       title: `Xóa ${typeLabel} này?`,
       description: `Xóa ${typeLabel} ${formatVND(advance.amount)} của ${famName}. Bạn có thể hoàn tác ngay sau đó.`,
       onConfirm: () => {
-        const snapshot = state;
+        const snapshot = stateRef.current;
+        const log = makeLogEntry(
+          'delete',
+          'advance',
+          `Xóa ${typeLabel} ${formatVND(advance.amount)} — ${famName}`
+        );
         setState((prev) => ({
           ...prev,
           advances: prev.advances.filter((a) => a.id !== advance.id),
-          logs: appendLog(
-            prev.logs,
-            'delete',
-            'advance',
-            `Xóa ${typeLabel} ${formatVND(advance.amount)} — ${famName}`
-          ),
+          logs: [log, ...prev.logs].slice(0, 120),
         }));
+        void runCloudWrite(() => deleteAdvanceCloud(advance.id, log));
         setConfirmState(null);
         showToast(`Đã xóa ${typeLabel}`, snapshot);
       },
@@ -475,38 +826,35 @@ export default function App() {
       : state.families.find((f) => f.id === expense.familyId)?.name || 'Không rõ';
     const shouldAddAdvance = !isEdit && alsoCountAsAdvance && !isFromFund;
     const total = expense.quantity * expense.unitPrice;
-    setState((prev) => {
-      const nextAdvances = shouldAddAdvance
-        ? [
-            {
-              id: createId('adv'),
-              familyId: expense.familyId,
-              amount: total,
-              dateTime: expense.dateTime,
-              note: `Tự trả tiền túi: ${expense.title}`,
-            },
-            ...prev.advances,
-          ]
-        : prev.advances;
+    const linkedAdvance: Advance | undefined = shouldAddAdvance
+      ? {
+          id: createId('adv'),
+          familyId: expense.familyId,
+          amount: total,
+          type: 'advance',
+          dateTime: expense.dateTime,
+          note: `Tự trả tiền túi: ${expense.title}`,
+        }
+      : undefined;
+    const log = makeLogEntry(
+      isEdit ? 'edit' : 'add',
+      'expense',
+      isEdit
+        ? `Sửa khoản chi "${expense.title}" (${formatVND(total)}) — ${famName}`
+        : `Thêm khoản chi "${expense.title}" (${formatVND(total)}) — ${famName}${
+            shouldAddAdvance ? ' (tính vào tiền ứng)' : ''
+          }`
+    );
 
-      return {
-        ...prev,
-        expenses: isEdit
-          ? prev.expenses.map((e) => (e.id === expense.id ? expense : e))
-          : [expense, ...prev.expenses],
-        advances: nextAdvances,
-        logs: appendLog(
-          prev.logs,
-          isEdit ? 'edit' : 'add',
-          'expense',
-          isEdit
-            ? `Sửa khoản chi "${expense.title}" (${formatVND(total)}) — ${famName}`
-            : `Thêm khoản chi "${expense.title}" (${formatVND(total)}) — ${famName}${
-                shouldAddAdvance ? ' (tính vào tiền ứng)' : ''
-              }`
-        ),
-      };
-    });
+    setState((prev) => ({
+      ...prev,
+      expenses: isEdit
+        ? prev.expenses.map((e) => (e.id === expense.id ? expense : e))
+        : [expense, ...prev.expenses],
+      advances: linkedAdvance ? [linkedAdvance, ...prev.advances] : prev.advances,
+      logs: [log, ...prev.logs].slice(0, 120),
+    }));
+    void runCloudWrite(() => saveExpenseCloud(expense, linkedAdvance, log));
     setExpenseModal({ open: false, editing: null });
     showToast(
       isEdit ? 'Đã cập nhật khoản chi' : `Đã thêm "${expense.title}" (${formatVND(total)})`
@@ -529,26 +877,28 @@ export default function App() {
       : isCollect
       ? 'Chưa thu'
       : 'Chưa hoàn trả';
+    const nextStatus: SettlementStatus = settled
+      ? {
+          settled: true,
+          settledAt: new Date().toISOString(),
+          amount: roundedAmt,
+        }
+      : { settled: false };
+    const log = makeLogEntry(
+      'edit',
+      'family',
+      `Trạng thái thanh toán ${famName}: ${label}`
+    );
 
     setState((prev) => ({
       ...prev,
       settlements: {
         ...(prev.settlements || {}),
-        [familyId]: settled
-          ? {
-              settled: true,
-              settledAt: new Date().toISOString(),
-              amount: roundedAmt,
-            }
-          : { settled: false },
+        [familyId]: nextStatus,
       },
-      logs: appendLog(
-        prev.logs,
-        'edit',
-        'family',
-        `Trạng thái thanh toán ${famName}: ${label}`
-      ),
+      logs: [log, ...prev.logs].slice(0, 120),
     }));
+    void runCloudWrite(() => saveSettlementCloud(familyId, nextStatus, log));
     showToast(`${famName}: ${label}`);
   };
 
@@ -558,17 +908,18 @@ export default function App() {
       title: 'Xóa khoản chi này?',
       description: `Xóa "${expense.title}" (${formatVND(total)}). Mọi số liệu chia tiền sẽ tự tính lại.`,
       onConfirm: () => {
-        const snapshot = state;
+        const snapshot = stateRef.current;
+        const log = makeLogEntry(
+          'delete',
+          'expense',
+          `Xóa khoản chi "${expense.title}" (${formatVND(total)})`
+        );
         setState((prev) => ({
           ...prev,
           expenses: prev.expenses.filter((e) => e.id !== expense.id),
-          logs: appendLog(
-            prev.logs,
-            'delete',
-            'expense',
-            `Xóa khoản chi "${expense.title}" (${formatVND(total)})`
-          ),
+          logs: [log, ...prev.logs].slice(0, 120),
         }));
+        void runCloudWrite(() => deleteExpenseCloud(expense.id, log));
         setConfirmState(null);
         showToast('Đã xóa khoản chi', snapshot);
       },
@@ -577,22 +928,30 @@ export default function App() {
 
   // Handlers: QR Accounts
   const handleSaveQrAccount = (account: QrAccount, isEdit: boolean) => {
-    setState((prev) => {
-      const shouldDefault = prev.qrAccounts.length === 0 ? true : account.isDefault;
-      const nextAcc = { ...account, isDefault: shouldDefault };
-      return {
-        ...prev,
-        qrAccounts: isEdit
-          ? prev.qrAccounts.map((q) => (q.id === account.id ? nextAcc : q))
-          : [...prev.qrAccounts, nextAcc],
-        logs: appendLog(
-          prev.logs,
-          isEdit ? 'edit' : 'add',
-          'qr',
-          `${isEdit ? 'Cập nhật' : 'Thêm'} mã QR "${account.label}"`
-        ),
-      };
-    });
+    const shouldDefault = state.qrAccounts.length === 0 ? true : account.isDefault;
+    const nextAcc = { ...account, isDefault: shouldDefault };
+    const nextList = isEdit
+      ? state.qrAccounts.map((q) =>
+          q.id === account.id ? nextAcc : shouldDefault ? { ...q, isDefault: false } : q
+        )
+      : [
+          ...state.qrAccounts.map((q) => (shouldDefault ? { ...q, isDefault: false } : q)),
+          nextAcc,
+        ];
+    const log = makeLogEntry(
+      isEdit ? 'edit' : 'add',
+      'qr',
+      `${isEdit ? 'Cập nhật' : 'Thêm'} mã QR "${account.label}"`
+    );
+
+    setState((prev) => ({
+      ...prev,
+      qrAccounts: nextList,
+      logs: [log, ...prev.logs].slice(0, 120),
+    }));
+    void runCloudWrite(() =>
+      saveQrAccountsCloud(shouldDefault ? nextList : [nextAcc], [], log)
+    );
     showToast(isEdit ? 'Đã cập nhật mã QR' : 'Đã thêm mã QR mới');
   };
 
@@ -601,18 +960,23 @@ export default function App() {
       title: `Xóa mã QR "${account.label}"?`,
       description: 'Bạn có thể hoàn tác ngay sau khi xóa.',
       onConfirm: () => {
-        const snapshot = state;
-        setState((prev) => {
-          const remaining = prev.qrAccounts.filter((q) => q.id !== account.id);
-          if (remaining.length > 0 && !remaining.some((q) => q.isDefault)) {
-            remaining[0] = { ...remaining[0], isDefault: true };
-          }
-          return {
-            ...prev,
-            qrAccounts: remaining,
-            logs: appendLog(prev.logs, 'delete', 'qr', `Xóa mã QR "${account.label}"`),
-          };
-        });
+        const snapshot = stateRef.current;
+        const remaining = snapshot.qrAccounts.filter((q) => q.id !== account.id);
+        let promoted: QrAccount | null = null;
+        if (remaining.length > 0 && !remaining.some((q) => q.isDefault)) {
+          promoted = { ...remaining[0], isDefault: true };
+          remaining[0] = promoted;
+        }
+        const log = makeLogEntry('delete', 'qr', `Xóa mã QR "${account.label}"`);
+
+        setState((prev) => ({
+          ...prev,
+          qrAccounts: remaining,
+          logs: [log, ...prev.logs].slice(0, 120),
+        }));
+        void runCloudWrite(() =>
+          saveQrAccountsCloud(promoted ? [promoted] : [], [account.id], log)
+        );
         setConfirmState(null);
         showToast('Đã xóa mã QR', snapshot);
       },
@@ -620,39 +984,44 @@ export default function App() {
   };
 
   const handleSetDefaultQr = (id: string) => {
+    const nextList = state.qrAccounts.map((q) => ({ ...q, isDefault: q.id === id }));
     setState((prev) => ({
       ...prev,
-      qrAccounts: prev.qrAccounts.map((q) => ({ ...q, isDefault: q.id === id })),
+      qrAccounts: nextList,
     }));
+    void runCloudWrite(() => saveQrAccountsCloud(nextList));
     showToast('Đã đặt làm mã QR mặc định');
   };
 
   const handleToggleActiveQr = (id: string) => {
+    const target = state.qrAccounts.find((q) => q.id === id);
+    if (!target) return;
+    const updated = { ...target, isActive: !target.isActive };
     setState((prev) => ({
       ...prev,
-      qrAccounts: prev.qrAccounts.map((q) =>
-        q.id === id ? { ...q, isActive: !q.isActive } : q
-      ),
+      qrAccounts: prev.qrAccounts.map((q) => (q.id === id ? updated : q)),
     }));
+    void runCloudWrite(() => saveQrAccountsCloud([updated]));
   };
 
   // Handlers: Itinerary
   const handleSaveItinerary = (item: ItineraryItem, isEdit: boolean) => {
+    const log = makeLogEntry(
+      isEdit ? 'edit' : 'add',
+      'itinerary',
+      isEdit
+        ? `Cập nhật lộ trình "${item.title}" (${item.location})`
+        : `Thêm chặng lộ trình "${item.title}" (${item.location})`
+    );
     setState((prev) => ({
       ...prev,
       itinerary: (isEdit
         ? prev.itinerary.map((it) => (it.id === item.id ? item : it))
         : [...prev.itinerary, item]
       ).sort(compareItineraryItems),
-      logs: appendLog(
-        prev.logs,
-        isEdit ? 'edit' : 'add',
-        'itinerary',
-        isEdit
-          ? `Cập nhật lộ trình "${item.title}" (${item.location})`
-          : `Thêm chặng lộ trình "${item.title}" (${item.location})`
-      ),
+      logs: [log, ...prev.logs].slice(0, 120),
     }));
+    void runCloudWrite(() => saveItineraryCloud(item, log));
     setItineraryModal({ open: false, editing: null });
     showToast(isEdit ? 'Đã cập nhật chặng lộ trình' : `Đã thêm chặng "${item.title}"`);
   };
@@ -662,30 +1031,121 @@ export default function App() {
       title: `Xóa chặng "${item.title}"?`,
       description: `Xóa mốc lộ trình tại ${item.location}. Bạn có thể bấm Hoàn tác ngay sau khi xóa.`,
       onConfirm: () => {
-        const snapshot = state;
+        const snapshot = stateRef.current;
+        const log = makeLogEntry(
+          'delete',
+          'itinerary',
+          `Xóa chặng lộ trình "${item.title}"`
+        );
         setState((prev) => ({
           ...prev,
           itinerary: prev.itinerary.filter((it) => it.id !== item.id),
-          logs: appendLog(
-            prev.logs,
-            'delete',
-            'itinerary',
-            `Xóa chặng lộ trình "${item.title}"`
-          ),
+          logs: [log, ...prev.logs].slice(0, 120),
         }));
+        void runCloudWrite(() => deleteItineraryCloud(item.id, log));
         setConfirmState(null);
         showToast('Đã xóa chặng lộ trình', snapshot);
       },
     });
   };
 
-  // Handlers: Settings & Share
+  // Handlers: Settings, Cloud Sync & Share
   const handleUpdateSettings = (partial: Partial<TripSettings>, logSummary: string) => {
+    const keys = Object.keys(partial);
+    const isThemeOnly = keys.length === 1 && 'theme' in partial;
+    if (isThemeOnly) {
+      setState((prev) => ({
+        ...prev,
+        settings: { ...prev.settings, theme: partial.theme! },
+      }));
+      return;
+    }
+
+    const nextSettings: TripSettings = { ...state.settings, ...partial };
+    const log = makeLogEntry('settings', 'settings', logSummary);
     setState((prev) => ({
       ...prev,
       settings: { ...prev.settings, ...partial },
-      logs: appendLog(prev.logs, 'settings', 'settings', logSummary),
+      logs: [log, ...prev.logs].slice(0, 120),
     }));
+
+    const hasPinChange = 'adminPin' in partial || 'hasCustomPin' in partial;
+    const hasPublicChange = keys.some(
+      (k) => k !== 'adminPin' && k !== 'hasCustomPin' && k !== 'theme'
+    );
+
+    if (hasPublicChange && hasPinChange) {
+      void runCloudWrite(async () => {
+        await saveTripSettingsCloud(nextSettings, log);
+        await savePrivatePinCloud(nextSettings.adminPin, nextSettings.hasCustomPin);
+      });
+    } else if (hasPinChange) {
+      void runCloudWrite(() =>
+        savePrivatePinCloud(nextSettings.adminPin, nextSettings.hasCustomPin, log)
+      );
+    } else if (hasPublicChange) {
+      void runCloudWrite(() => saveTripSettingsCloud(nextSettings, log));
+    }
+  };
+
+  const handleSyncToCloud = async () => {
+    if (!isAdmin || isSyncingCloud) return;
+    setIsSyncingCloud(true);
+    try {
+      await replaceFullTripCloud(stateRef.current, true);
+      showToast('Đã đồng bộ toàn bộ dữ liệu lên đám mây!');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      if (msg.includes('quota') || msg.includes('resource-exhausted')) {
+        showToast('Hạn mức lưu trữ hôm nay đã đầy, vui lòng thử lại sau.');
+      } else {
+        showToast('Đồng bộ thất bại. Vui lòng thử lại.');
+      }
+    } finally {
+      setIsSyncingCloud(false);
+    }
+  };
+
+  const handleApplyDefaultItinerary = () => {
+    if (!isAdmin) return;
+    setConfirmState({
+      title: 'Nạp lộ trình 12/12 – 13/12/2026?',
+      description:
+        'Danh sách chặng lộ trình sẽ được cập nhật thành 8 chặng (12/12 – 13/12/2026) và đồng bộ cho mọi người xem. Dữ liệu gia đình & chi tiêu vẫn giữ nguyên.',
+      confirmLabel: 'Nạp lộ trình',
+      onConfirm: () => {
+        const snapshot = stateRef.current;
+        const freshItinerary = DEFAULT_ITINERARY.map((item) => ({ ...item }));
+        const nextSettings: TripSettings = {
+          ...snapshot.settings,
+          startDate: '2026-12-12',
+          endDate: '2026-12-13',
+        };
+        const log = makeLogEntry(
+          'edit',
+          'itinerary',
+          'Cập nhật lộ trình 8 chặng ngày 12/12 – 13/12/2026'
+        );
+
+        setState((prev) => ({
+          ...prev,
+          itinerary: freshItinerary,
+          settings: nextSettings,
+          logs: [log, ...prev.logs].slice(0, 120),
+        }));
+        setIsSyncingCloud(true);
+        void runCloudWrite(async () => {
+          try {
+            await replaceItineraryOnlyCloud(freshItinerary, log);
+            await saveTripSettingsCloud(nextSettings);
+          } finally {
+            setIsSyncingCloud(false);
+          }
+        });
+        setConfirmState(null);
+        showToast('Đã cập nhật & đồng bộ lộ trình 12/12 – 13/12', snapshot);
+      },
+    });
   };
 
   const handleShareSummary = async () => {
@@ -702,13 +1162,23 @@ export default function App() {
     setConfirmState({
       title: 'Khôi phục dữ liệu mẫu?',
       description:
-        'Toàn bộ dữ liệu hiện tại sẽ được khôi phục về danh sách 7 gia đình mặc định (1.500.000đ tiền ứng). Bạn có thể bấm Hoàn tác ngay sau đó.',
+        'Toàn bộ dữ liệu hiện tại sẽ được khôi phục về danh sách 7 gia đình mặc định (1.500.000đ tiền ứng) và đồng bộ lên đám mây. Bạn có thể bấm Hoàn tác ngay sau đó.',
       confirmLabel: 'Khôi phục mẫu',
       onConfirm: () => {
-        const snapshot = state;
+        const snapshot = stateRef.current;
         const sample = createSampleState();
-        sample.settings.theme = state.settings.theme;
+        sample.settings.theme = snapshot.settings.theme;
+        sample.settings.adminPin = snapshot.settings.adminPin;
+        sample.settings.hasCustomPin = snapshot.settings.hasCustomPin;
         setState(sample);
+        setIsSyncingCloud(true);
+        void runCloudWrite(async () => {
+          try {
+            await replaceFullTripCloud(sample, true);
+          } finally {
+            setIsSyncingCloud(false);
+          }
+        });
         setConfirmState(null);
         showToast('Đã khôi phục dữ liệu mẫu', snapshot);
       },
@@ -722,15 +1192,26 @@ export default function App() {
         'Xóa sạch danh sách gia đình, khoản ứng và khoản chi để tạo chuyến đi mới hoàn toàn.',
       confirmLabel: 'Xóa tất cả',
       onConfirm: () => {
-        const snapshot = state;
-        setState((prev) => ({
-          ...prev,
+        const snapshot = stateRef.current;
+        const log = makeLogEntry('reset', 'system', 'Đã xóa toàn bộ dữ liệu chuyến đi');
+        const cleared: AppState = {
+          ...snapshot,
           families: [],
           advances: [],
           expenses: [],
           itinerary: [],
-          logs: appendLog([], 'reset', 'system', 'Đã xóa toàn bộ dữ liệu chuyến đi'),
-        }));
+          settlements: {},
+          logs: [log],
+        };
+        setState(cleared);
+        setIsSyncingCloud(true);
+        void runCloudWrite(async () => {
+          try {
+            await replaceFullTripCloud(cleared, true);
+          } finally {
+            setIsSyncingCloud(false);
+          }
+        });
         setConfirmState(null);
         showToast('Đã xóa toàn bộ dữ liệu', snapshot);
       },
@@ -983,6 +1464,10 @@ export default function App() {
                 state={state}
                 summary={summary}
                 isAdmin={isAdmin}
+                adminEmail={firebaseUser?.email}
+                isSyncingCloud={isSyncingCloud}
+                onSyncToCloud={() => isAdmin && void handleSyncToCloud()}
+                onApplyDefaultItinerary={() => isAdmin && handleApplyDefaultItinerary()}
                 onRequestAdmin={() => setShowAdminPinModal(true)}
                 onLogoutAdmin={lockAdmin}
                 onUpdateSettings={(partial, logSummary) => {
@@ -1063,7 +1548,11 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  setState(toast.undoSnapshot!);
+                  const snap = toast.undoSnapshot!;
+                  setState(snap);
+                  if (isAdmin) {
+                    void runCloudWrite(() => replaceFullTripCloud(snap, true));
+                  }
                   setToast(null);
                   showToast('Đã hoàn tác thay đổi');
                 }}
@@ -1145,7 +1634,16 @@ export default function App() {
       {showAdminPinModal && (
         <AdminPinModal
           expectedPin={state.settings.adminPin}
-          onClose={() => setShowAdminPinModal(false)}
+          isGoogleAdminSignedIn={isVerifiedAdminUser}
+          signedInEmail={firebaseUser?.email}
+          authBusy={authBusy}
+          authError={authError}
+          onGoogleSignIn={() => void handleGoogleAdminSignIn()}
+          onSignOutGoogle={() => void handleSignOutGoogle()}
+          onClose={() => {
+            setAuthError('');
+            setShowAdminPinModal(false);
+          }}
           onSuccess={unlockAdmin}
         />
       )}
